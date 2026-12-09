@@ -22,7 +22,12 @@ from PIL import Image, ImageOps  # 🖼️ 이미지 실제 크기 계산 및 �
 from PIL.ExifTags import TAGS, GPSTAGS  # 🔧 사진 GPS 좌표 추출용
 import re  # 🔧 지도 URL에서 좌표 파싱용
 import hmac  # 🔐 비밀번호 안전 비교용
-from urllib.parse import quote  # 🔧 카카오맵 검색 링크용 URL 인코딩
+from urllib.parse import quote, unquote  # 🔧 카카오맵 검색 링크용 URL 인코딩 / 저장소 파일 경로 해석용
+import time  # ⏱️ 엑셀 생성 소요시간·시간 예산 관리용
+import numbers  # 🔢 엑셀에 숫자 칸을 숫자로 기록하기 위한 타입 판별용
+import threading  # 🧵 사진 동시 처리 시 메모리 보호(동시 작업 수 제한)용
+from concurrent.futures import ThreadPoolExecutor, as_completed  # ⚡ 사진 병렬 처리용
+from requests.adapters import HTTPAdapter  # ⚡ 병렬 다운로드용 연결 풀 확장
 
 # 🏢 페이지 기본 설정
 try:
@@ -360,6 +365,303 @@ def log_access(action, detail=""):
 if not st.session_state.get("login_logged"):
     log_access("로그인(세션 시작)")
     st.session_state.login_logged = True
+
+# ==========================================================
+# ⚡ [신규] 사진 포함 엑셀 고속 생성
+#   · 원본(수 MB)을 매번 받지 않고, 한 번 만들어 둔 작은 썸네일(수십 KB)을 재사용 → 두 번째부터 매우 빠름
+#   · 썸네일은 저장소의 infra_photos_thumb/ 폴더에 '비공개'로 저장 (원본 사진·표·삭제 기능에는 영향 없음)
+#   · 여러 장을 동시에 받고, JPEG는 축소 상태로 읽어서 변환 속도·메모리를 크게 줄임
+#   · 시간이 너무 오래 걸리면 만들어 둔 썸네일까지만 저장하고 멈춤 → 같은 버튼을 다시 누르면 이어서 진행
+# ==========================================================
+THUMB_PREFIX = "infra_photos_thumb/"
+THUMB_MAX_EDGE = 480         # 썸네일 긴 변 최대 픽셀
+THUMB_QUALITY = 70           # 썸네일 JPEG 품질
+FETCH_WORKERS = 12           # 동시에 사진을 받는 개수 (메모리 절약을 위해 너무 크게 하지 않음)
+UPLOAD_WORKERS = 6           # 새 썸네일을 저장소에 올리는 동시 작업 수
+SLOW_PATH_BUDGET_SEC = 150   # 원본에서 썸네일을 새로 만드는 작업의 시간 예산(초). 넘으면 보류 → 다시 누르면 이어서
+EXCEL_MAX_PHOTOS_PER_ROW = 5     # 한 행에 세로로 쌓는 사진 최대 장수
+EXCEL_TOTAL_PHOTO_CAP = 1200     # 엑셀 한 파일에 넣는 사진 최대 장수 (파일이 너무 커지는 것 방지)
+EXCEL_SLOT_PX = 120              # 사진 1장이 차지하는 행 높이(px)
+EXCEL_MAX_ROW_PX = 540           # 엑셀 행 높이 상한(409pt) 안쪽으로 제한
+EXCEL_PHOTO_COL_CHARS = 35       # 사진 열 너비(글자 수 기준)
+RESAMPLE_LANCZOS = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+_DECODE_SLOTS = threading.BoundedSemaphore(4)  # 큰 사진을 동시에 '펼치는' 작업은 4개로 제한 (서버 메모리 보호)
+
+
+def blob_name_from_url(url):
+    """사진 URL → 저장소 안의 파일 경로 (예: infra_photos/abc.jpg). 이 앱 저장소 사진이 아니면 None"""
+    marker = f"{bucket.name}/"
+    if not url or marker not in url:
+        return None
+    name = url.split(marker, 1)[1].split("?", 1)[0]
+    if name.startswith("o/") and "/v0/b/" in url:  # firebasestorage.googleapis.com/v0/b/버킷/o/경로 형식 대응
+        name = name[2:]
+    return unquote(name) or None
+
+
+def thumb_name_for_blob_name(blob_name):
+    """원본 경로 → 썸네일 경로 (infra_photos/abc.png → infra_photos_thumb/abc.jpg). 이 앱 사진 폴더가 아니면 None"""
+    prefix = "infra_photos/"
+    if not blob_name or not blob_name.startswith(prefix):
+        return None
+    base = blob_name[len(prefix):]
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    return f"{THUMB_PREFIX}{stem}.jpg" if stem else None
+
+
+def _widen_storage_pool(size=32):
+    """사진을 동시에 받을 때 연결 풀 부족으로 느려지지 않도록 저장소 연결 풀을 키움 (실패해도 무시)"""
+    try:
+        bucket.client._http.mount("https://", HTTPAdapter(pool_connections=size, pool_maxsize=size))
+    except Exception:
+        pass
+
+
+def _shutdown_now(pool):
+    """남은 대기 작업을 취소하고 즉시 종료 (사용자가 화면을 닫거나 새로 누른 경우 등)"""
+    try:
+        pool.shutdown(wait=False, cancel_futures=True)
+    except TypeError:
+        pool.shutdown(wait=False)
+
+
+def _fetch_original_bytes(url, blob_name):
+    """원본 사진 내려받기: 저장소 직접 접근(공개/비공개 무관) → 실패 시 공개 URL로 재시도"""
+    if blob_name:
+        try:
+            return bucket.blob(blob_name).download_as_bytes(timeout=60)
+        except Exception as e:
+            if type(e).__name__ == "NotFound":  # 저장소에 파일 자체가 없음 → 공개 URL로 다시 시도해도 소용없음
+                raise FileNotFoundError("저장소에 파일이 없음(삭제된 사진)")
+    resp = requests.get(url, timeout=(5, 40))
+    if resp.status_code == 404:
+        raise FileNotFoundError("저장소에 파일이 없음(삭제된 사진)")
+    resp.raise_for_status()
+    return resp.content
+
+
+def _make_thumbnail(raw_bytes):
+    """원본 바이트 → (썸네일 JPEG 바이트, 가로px, 세로px). JPEG는 처음부터 축소된 크기로 읽어 속도·메모리를 크게 줄임"""
+    img = Image.open(io.BytesIO(raw_bytes))
+    try:
+        img.draft("RGB", (THUMB_MAX_EDGE, THUMB_MAX_EDGE))
+    except Exception:
+        pass
+    img = ImageOps.exif_transpose(img)  # 촬영 방향(EXIF)대로 세워 저장 → 세로 사진이 옆으로 눕지 않음
+    if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+        img = img.convert("RGBA")
+        bg = Image.new("RGB", img.size, (255, 255, 255))
+        bg.paste(img, mask=img.split()[-1])
+        img = bg
+    elif img.mode != "RGB":
+        img = img.convert("RGB")
+    img.thumbnail((THUMB_MAX_EDGE, THUMB_MAX_EDGE), RESAMPLE_LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=THUMB_QUALITY)
+    return buf.getvalue(), img.size[0], img.size[1]
+
+
+def _fetch_photo_thumb(url, deadline):
+    """사진 1장의 썸네일 확보 (스레드에서 실행, 예외를 밖으로 던지지 않음).
+    source: cache(저장돼 있던 썸네일) / made(원본에서 새로 생성) / deferred(시간 예산 초과로 보류) / fail(실패)"""
+    res = {"url": url, "data": None, "w": 0, "h": 0, "source": "fail", "cache_name": None, "error": ""}
+    try:
+        blob_name = blob_name_from_url(url)
+        thumb_name = thumb_name_for_blob_name(blob_name)
+        # 1) 저장해 둔 썸네일이 있으면 그걸 사용 (원본의 수십 분의 일 크기 → 매우 빠름)
+        if thumb_name:
+            try:
+                data = bucket.blob(thumb_name).download_as_bytes(timeout=20)
+                w, h = Image.open(io.BytesIO(data)).size
+                res.update(data=data, w=w, h=h, source="cache")
+                return res
+            except Exception:
+                pass  # 없거나 읽기 실패 → 아래에서 원본으로 새로 만든다
+        # 2) 처음 1회: 원본에서 썸네일 생성 (시간 예산을 넘겼으면 이번엔 건너뜀)
+        if time.monotonic() > deadline:
+            res["source"] = "deferred"
+            return res
+        raw = _fetch_original_bytes(url, blob_name)
+        with _DECODE_SLOTS:
+            data, w, h = _make_thumbnail(raw)
+        raw = None  # 원본 바이트는 바로 해제
+        res.update(data=data, w=w, h=h, source="made", cache_name=thumb_name)
+    except Exception as e:
+        res["error"] = f"{type(e).__name__}: {e}"[:120]
+    return res
+
+
+def _save_thumb_to_storage(thumb_name, data):
+    """새로 만든 썸네일을 저장소에 비공개로 저장 (실패해도 엑셀 생성에는 영향 없음)"""
+    try:
+        bucket.blob(thumb_name).upload_from_string(data, content_type="image/jpeg", timeout=30)
+        return True
+    except Exception:
+        return False
+
+
+def delete_photo_with_thumb(blob_name):
+    """사진 삭제 시 원본과 (있다면) 엑셀용 썸네일을 함께 삭제 — 지운 사진의 축소본이 저장소에 남지 않도록"""
+    try:
+        bucket.blob(blob_name).delete()
+    except Exception:
+        pass
+    thumb_name = thumb_name_for_blob_name(unquote(str(blob_name).split("?", 1)[0]))
+    if thumb_name:
+        try:
+            bucket.blob(thumb_name).delete()
+        except Exception:
+            pass
+
+
+def _excel_text(v):
+    """엑셀 칸에 쓸 글자로 변환 (빈 값은 'nan'/'None'이 아니라 빈 칸으로)"""
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    return str(v)
+
+
+def build_excel_with_photos(rows_df, headers, photo_col_name, full_photos_by_id, sensitive_cols, progress_cb=None):
+    """사진 포함 엑셀(.xlsx) 생성. 반환: (엑셀 바이트, 통계 dict).
+    Streamlit(st.*)은 호출하지 않고, 진행 상황은 progress_cb(phase, done, total)로만 알린다."""
+    t0 = time.monotonic()
+    notify = progress_cb or (lambda phase, done, total: None)
+
+    # 1) 행마다 엑셀에 넣을 사진 목록 결정 (행당 최대 5장 + 파일 전체 상한)
+    row_urls, cap_note = [], []
+    used = capped = row_limit_omitted = 0
+    for _, row in rows_df.iterrows():
+        urls = list(full_photos_by_id.get(str(row.get("doc_id", "")), []))
+        if not urls and photo_col_name:
+            cell = row.get(photo_col_name, "")
+            single = cell[0] if isinstance(cell, list) and cell else cell
+            if isinstance(single, str) and single.startswith("http"):
+                urls = [single]
+        if len(urls) > EXCEL_MAX_PHOTOS_PER_ROW:
+            row_limit_omitted += len(urls) - EXCEL_MAX_PHOTOS_PER_ROW
+            urls = urls[:EXCEL_MAX_PHOTOS_PER_ROW]
+        room = max(EXCEL_TOTAL_PHOTO_CAP - used, 0)
+        was_capped = len(urls) > room
+        if was_capped:
+            capped += len(urls) - room
+            urls = urls[:room]
+        used += len(urls)
+        row_urls.append(urls)
+        cap_note.append(was_capped)
+
+    # 2) 사진 썸네일 확보 — 여러 장 동시 처리 (새로 만든 썸네일은 저장소에 올려 두었다가 다음에 재사용)
+    unique_urls = list(dict.fromkeys(u for urls in row_urls for u in urls))
+    results = {}
+    upload_futs = []
+    if unique_urls:
+        _widen_storage_pool()
+        deadline = time.monotonic() + SLOW_PATH_BUDGET_SEC
+        fetch_pool = ThreadPoolExecutor(max_workers=FETCH_WORKERS)
+        upload_pool = ThreadPoolExecutor(max_workers=UPLOAD_WORKERS)
+        try:
+            futures = [fetch_pool.submit(_fetch_photo_thumb, u, deadline) for u in unique_urls]
+            total = len(futures)
+            for done, fut in enumerate(as_completed(futures), start=1):
+                res = fut.result()
+                results[res["url"]] = res
+                if res["source"] == "made" and res["cache_name"]:
+                    upload_futs.append(upload_pool.submit(_save_thumb_to_storage, res["cache_name"], res["data"]))
+                if done % 4 == 0 or done == total:
+                    notify("photos", done, total)
+            fetch_pool.shutdown(wait=True)
+            upload_pool.shutdown(wait=True)  # 새 썸네일 저장이 끝날 때까지 잠깐 대기
+        except BaseException:
+            _shutdown_now(fetch_pool)
+            _shutdown_now(upload_pool)
+            raise
+    saved = sum(1 for f in upload_futs if f.done() and not f.cancelled() and f.result())
+
+    # 3) 엑셀 조립
+    notify("excel", 0, 0)
+    output = io.BytesIO()
+    workbook = xlsxwriter.Workbook(output, {"in_memory": True})
+    ws = workbook.add_worksheet("점검이력대장")
+    header_fmt = workbook.add_format({"bold": True, "bg_color": "#D3D3D3", "border": 1, "align": "center", "valign": "vcenter"})
+    cell_fmt = workbook.add_format({"border": 1, "valign": "vcenter"})
+    link_fmt = workbook.add_format({"border": 1, "valign": "vcenter", "font_color": "blue", "underline": 1})
+
+    for ci, h in enumerate(headers):
+        ws.write_string(0, ci, str(h), header_fmt)
+        ws.set_column(ci, ci, 15)
+    photo_col_idx = headers.index(photo_col_name) if photo_col_name in headers else -1
+    if photo_col_idx != -1:
+        ws.set_column(photo_col_idx, photo_col_idx, EXCEL_PHOTO_COL_CHARS)
+    col_px = int(EXCEL_PHOTO_COL_CHARS * 7 + 5)
+
+    placed = 0
+    for r, (_, row) in enumerate(rows_df.iterrows()):
+        xr = r + 1
+        urls = row_urls[r]
+        n = max(len(urls), 1)
+        row_px = min(EXCEL_SLOT_PX * n, EXCEL_MAX_ROW_PX)  # 사진 수에 맞춰 행 높이 자동 조정
+        ws.set_row(xr, row_px * 0.75)
+        slot_h = row_px / n
+
+        for ci, col_name in enumerate(headers):
+            if ci == photo_col_idx:
+                ws.write_blank(xr, ci, None, cell_fmt)
+                ok = 0
+                for i, u in enumerate(urls):
+                    res = results.get(u)
+                    if res and res["data"]:
+                        scale = min((col_px - 10) / res["w"], (slot_h - 10) / res["h"], 1.0)
+                        try:
+                            ws.insert_image(xr, ci, f"photo_{xr}_{i}.jpg", {
+                                "image_data": io.BytesIO(res["data"]),
+                                "x_scale": scale, "y_scale": scale,
+                                "x_offset": 5, "y_offset": 5 + i * slot_h,
+                                "object_position": 1,
+                                "description": "현장 사진",
+                            })
+                            ok += 1
+                        except Exception:  # 형식이 깨진 이미지 한 장 때문에 전체 엑셀이 실패하지 않도록
+                            res["data"], res["source"], res["error"] = None, "fail", "이미지 형식 오류"
+                placed += ok
+                if urls and ok == 0:
+                    all_deferred = all(results.get(u, {}).get("source") == "deferred" for u in urls)
+                    ws.write_string(xr, ci, "(사진 준비 중 — 같은 버튼을 다시 누르면 포함됩니다)" if all_deferred else "사진 로드 실패", cell_fmt)
+                elif not urls and cap_note[r]:
+                    ws.write_string(xr, ci, "(사진 수 상한으로 생략)", cell_fmt)
+                continue
+
+            v = row.get(col_name, "")
+            if isinstance(v, numbers.Real) and not isinstance(v, bool) and not pd.isna(v):
+                ws.write_number(xr, ci, v, cell_fmt)
+                continue
+            text = _excel_text(v)
+            if col_name in sensitive_cols:
+                text = mask_sensitive_text(text)  # 전화번호·주민번호·이메일 자동 마스킹
+            if text.startswith(("http://", "https://")) and len(text) <= 2000:
+                if ws.write_url(xr, ci, text, link_fmt, string=text) != 0:  # 지도 링크는 클릭 가능한 링크로
+                    ws.write_string(xr, ci, text, cell_fmt)
+            else:
+                ws.write_string(xr, ci, text, cell_fmt)  # '='로 시작하는 글이 수식으로 오인되지 않도록 문자열로 기록
+
+    workbook.close()
+
+    counts = {"cache": 0, "made": 0, "deferred": 0, "fail": 0}
+    for res in results.values():
+        counts[res["source"]] = counts.get(res["source"], 0) + 1
+    first_error = next((r["error"] for r in results.values() if r["source"] == "fail" and r["error"]), "")
+    stats = {
+        "rows": len(row_urls), "placed": placed,
+        "cache": counts["cache"], "made": counts["made"], "saved": saved,
+        "deferred": counts["deferred"], "failed": counts["fail"],
+        "capped": capped, "row_limit_omitted": row_limit_omitted,
+        "first_error": first_error, "elapsed": time.monotonic() - t0,
+    }
+    return output.getvalue(), stats
+
 
 st.title("📱 시설관리팀 운영 웹")
 st.markdown("---")
@@ -748,126 +1050,71 @@ with col_down1:
     )
 
 with col_down2:
+    st.caption("⚡ 처음 한 번은 사진 축소본(썸네일)을 만드느라 시간이 걸리고, 그 뒤로는 저장된 축소본을 재사용해 훨씬 빠릅니다.")
     if st.button("🖼️ 사진 포함 정식 엑셀 생성하기", use_container_width=True):
         photo_col_name = next((c for c in col_order if "사진" in c or "URL" in c or "링크" in c), None)
+        progress_bar = st.progress(0.0, text="사진 목록을 불러오는 중...")
 
-        with st.spinner("클라우드에서 현장 사진들을 모두 불러와 엑셀 셀 크기에 딱 맞게 자동 조정 중입니다..."):
+        # 🔧 표에는 대표사진 1장만 남아있으므로, DB에서 각 행의 '전체 사진 목록'을 doc_id 기준으로 다시 불러온다
+        full_photos_by_id = {}
+        for doc in db.collection("infra_management").stream():
+            d = doc.to_dict()
+            raw_val = d.get(photo_col_name, []) if photo_col_name else []
+            if isinstance(raw_val, list):
+                urls = [str(u).strip() for u in raw_val if str(u).strip().startswith("http")]
+            elif isinstance(raw_val, str) and raw_val.strip().startswith("http"):
+                urls = [raw_val.strip()]
+            else:
+                urls = []
+            full_photos_by_id[doc.id] = urls
 
-            # 🔧 [개선] 표에는 대표사진 1장만 남아있으므로, DB에서 각 행의 '전체 사진 목록'을 doc_id 기준으로 다시 불러온다
-            raw_docs = db.collection("infra_management").stream()
-            full_photos_by_id = {}
-            for doc in raw_docs:
-                d = doc.to_dict()
-                raw_val = d.get(photo_col_name, []) if photo_col_name else []
-                if isinstance(raw_val, list):
-                    urls = [str(u).strip() for u in raw_val if str(u).strip().startswith("http")]
-                elif isinstance(raw_val, str) and raw_val.strip().startswith("http"):
-                    urls = [raw_val.strip()]
-                else:
-                    urls = []
-                full_photos_by_id[doc.id] = urls
+        def _on_excel_progress(phase, done, total):
+            if phase == "photos":
+                progress_bar.progress(min(done / max(total, 1), 1.0) * 0.9, text=f"사진 준비 중... {done}/{total}장")
+            else:
+                progress_bar.progress(0.95, text="엑셀 파일 만드는 중...")
 
-            output = io.BytesIO()
-            workbook = xlsxwriter.Workbook(output, {'in_memory': True})
-            worksheet = workbook.add_worksheet("점검이력대장")
+        try:
+            xlsx_bytes, xl_stats = build_excel_with_photos(
+                edited_df, display_order, photo_col_name, full_photos_by_id, sensitive_text_cols, _on_excel_progress
+            )
+        except Exception as e:
+            xlsx_bytes, xl_stats = None, None
+            progress_bar.empty()
+            st.error(f"엑셀 생성 중 오류가 발생했습니다: {type(e).__name__}: {e}")
 
-            header_format = workbook.add_format({'bold': True, 'bg_color': '#D3D3D3', 'border': 1, 'align': 'center', 'valign': 'vcenter'})
-            cell_format = workbook.add_format({'border': 1, 'valign': 'vcenter'})
-
-            headers = display_order
-            for col_num, header in enumerate(headers):
-                worksheet.write(0, col_num, header, header_format)
-                worksheet.set_column(col_num, col_num, 15)
-
-            # 🔧 [개선] 사진을 세로로 쌓는 방식 — 행마다 사진 개수에 맞춰 높이를 다르게 자동 조정
-            single_photo_row_height = 90       # 사진 한 장당 차지할 행 높이
-            col_width_excel = 35               # 사진 열 너비(고정)
-            target_px_width = col_width_excel * 7
-            target_px_height_per_img = single_photo_row_height * 1.3
-
-            photo_col_idx = headers.index(photo_col_name) if photo_col_name in headers else -1
-            if photo_col_idx != -1:
-                worksheet.set_column(photo_col_idx, photo_col_idx, col_width_excel)
-
-            MAX_PHOTOS_PER_ROW = 5      # 지나치게 큰 행 방지용 안전장치 (기존 10 → 5로 축소)
-            TOTAL_PHOTO_CAP = 1200      # 🔧 압축 적용 후 여유 있게 상향 (기존 400 → 1200)
-            total_inserted = 0
-
-            for row_num, (_, row) in enumerate(edited_df.iterrows()):
-                doc_id_val = str(row.get("doc_id", ""))
-                cell_data = row.get(photo_col_name, "") if photo_col_idx != -1 else None
-
-                photo_urls = full_photos_by_id.get(doc_id_val, [])
-                if not photo_urls and cell_data:
-                    # DB에서 못 찾은 경우(예: 저장 전 sample 행)엔 표에 있던 대표사진이라도 사용
-                    single = cell_data[0] if isinstance(cell_data, list) else cell_data
-                    if isinstance(single, str) and single.startswith("http"):
-                        photo_urls = [single]
-                photo_urls = photo_urls[:MAX_PHOTOS_PER_ROW]
-
-                # 사진 개수에 맞춰 이 행의 높이를 동적으로 늘림 (최소 1장 높이는 확보)
-                photo_count = max(len(photo_urls), 1)
-                row_height = single_photo_row_height * photo_count
-                worksheet.set_row(row_num + 1, min(row_height, 400))  # 엑셀 행 높이 상한(409pt) 안전 마진
-
-                for col_num, col_name in enumerate(display_order):
-                    val_data = row.get(col_name, "")
-
-                    if col_num == photo_col_idx:
-                        if photo_urls:
-                            for i, url in enumerate(photo_urls):
-                                if total_inserted >= TOTAL_PHOTO_CAP:
-                                    worksheet.write(row_num + 1, col_num, f"(사진 {len(photo_urls)}장, 용량 제한으로 일부 생략)", cell_format)
-                                    break
-                                try:
-                                    img_res = requests.get(url, timeout=8)
-                                    image = Image.open(io.BytesIO(img_res.content))
-                                    if image.mode != "RGB":
-                                        image = image.convert("RGB")
-
-                                    # 🔧 [개선] 삽입 전에 실제 픽셀 크기와 용량 자체를 확 줄임 (메모리/파일크기 절감 핵심)
-                                    max_dim = int(target_px_width * 2)
-                                    if max(image.size) > max_dim:
-                                        image.thumbnail((max_dim, max_dim), Image.LANCZOS)
-
-                                    resized_width, resized_height = image.size
-                                    compressed_buf = io.BytesIO()
-                                    image.save(compressed_buf, format="JPEG", quality=60)
-                                    compressed_buf.seek(0)
-
-                                    scale_x = (target_px_width - 10) / resized_width
-                                    scale_y = (target_px_height_per_img - 10) / resized_height
-                                    optimal_scale = min(scale_x, scale_y, 1.0)
-
-                                    worksheet.insert_image(
-                                        row_num + 1, col_num, url,
-                                        {
-                                            'image_data': compressed_buf,
-                                            'x_scale': optimal_scale,
-                                            'y_scale': optimal_scale,
-                                            'x_offset': 5,
-                                            'y_offset': 5 + i * target_px_height_per_img,
-                                            'object_position': 1
-                                        }
-                                    )
-                                    total_inserted += 1
-                                except Exception:
-                                    worksheet.write(row_num + 1, col_num, "사진 로드 실패", cell_format)
-                        else:
-                            worksheet.write(row_num + 1, col_num, "", cell_format)
-                    else:
-                        val = str(val_data) if val_data is not None else ""
-                        if col_name in sensitive_text_cols:
-                            val = mask_sensitive_text(val)
-                        worksheet.write(row_num + 1, col_num, val, cell_format)
-
-            workbook.close()
-            st.session_state.excel_output = output.getvalue()
-            log_access("엑셀 생성", f"이름가리기={mask_active}")
-
-        st.success("✅ 엑셀 파일 생성이 완료되었습니다! 아래 버튼을 눌러 저장하세요.")
+        if xlsx_bytes is not None:
+            progress_bar.empty()
+            st.session_state.excel_output = xlsx_bytes
+            st.session_state.excel_partial = int(xl_stats["deferred"])  # 0이면 완성본, 1 이상이면 사진이 덜 들어간 임시본
+            log_access("엑셀 생성", f"이름가리기={mask_active}, 사진={xl_stats['placed']}장")
+            if xl_stats["deferred"]:
+                st.warning(
+                    f"⏳ 시간 제한({SLOW_PATH_BUDGET_SEC}초) 때문에 사진 {xl_stats['deferred']}장이 아직 준비되지 않았습니다. "
+                    "같은 버튼을 한 번 더 누르면 이어서 처리해 완성합니다 (이미 만든 썸네일은 저장되어 있어 훨씬 빠릅니다)."
+                )
+            else:
+                st.success(
+                    f"✅ 엑셀 파일 생성이 완료되었습니다! (사진 {xl_stats['placed']}장 · "
+                    f"{len(xlsx_bytes) / 1024 / 1024:.1f}MB · {xl_stats['elapsed']:.0f}초) 아래 버튼을 눌러 저장하세요."
+                )
+            if xl_stats["saved"]:
+                st.caption(f"🆕 이번에 새로 만든 썸네일 {xl_stats['saved']}장을 저장해 두었습니다. 다음부터는 훨씬 빨라집니다.")
+            if xl_stats["made"] > xl_stats["saved"]:
+                st.caption(f"⚠️ 새로 만든 썸네일 {xl_stats['made'] - xl_stats['saved']}장은 저장하지 못했습니다 (이번 엑셀에는 정상 포함됨). 다음에 다시 시도합니다.")
+            if xl_stats["failed"]:
+                st.warning(
+                    f"⚠️ 사진 {xl_stats['failed']}장은 불러오지 못해 '사진 로드 실패'로 표시했습니다 "
+                    f"(삭제된 사진이거나 네트워크 오류일 수 있습니다). 첫 오류: {xl_stats['first_error']}"
+                )
+            if xl_stats["capped"]:
+                st.info(f"ℹ️ 파일 크기 보호를 위해 사진은 최대 {EXCEL_TOTAL_PHOTO_CAP}장까지만 넣습니다 ({xl_stats['capped']}장 제외).")
+            if xl_stats["row_limit_omitted"]:
+                st.caption(f"ℹ️ 한 행에는 사진을 최대 {EXCEL_MAX_PHOTOS_PER_ROW}장까지만 넣습니다 ({xl_stats['row_limit_omitted']}장 제외).")
 
     if "excel_output" in st.session_state:
+        if st.session_state.get("excel_partial"):
+            st.caption(f"⚠️ 아래 파일은 사진 {st.session_state.excel_partial}장이 빠진 임시본입니다. 위 버튼을 한 번 더 눌러 완성하세요.")
         st.download_button(
             label="💾 완성된 엑셀(.xlsx) 저장하기",
             data=st.session_state.excel_output,
@@ -962,12 +1209,10 @@ if save_btn:
                                 for url in photo_url:
                                     if "sisul-2026.firebasestorage.app/" in url:
                                         blob_name = url.split("sisul-2026.firebasestorage.app/")[-1]
-                                        try: bucket.blob(blob_name).delete()
-                                        except Exception: pass
+                                        delete_photo_with_thumb(blob_name)  # 원본 + 엑셀용 썸네일 함께 삭제
                             elif photo_url and "sisul-2026.firebasestorage.app/" in photo_url:
                                 blob_name = photo_url.split("sisul-2026.firebasestorage.app/")[-1]
-                                try: bucket.blob(blob_name).delete()
-                                except Exception: pass
+                                delete_photo_with_thumb(blob_name)  # 원본 + 엑셀용 썸네일 함께 삭제
                     doc_ref.delete()
                 except Exception:
                     pass
