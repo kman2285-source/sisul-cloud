@@ -379,11 +379,14 @@ THUMB_QUALITY = 70           # 썸네일 JPEG 품질
 FETCH_WORKERS = 12           # 동시에 사진을 받는 개수 (메모리 절약을 위해 너무 크게 하지 않음)
 UPLOAD_WORKERS = 6           # 새 썸네일을 저장소에 올리는 동시 작업 수
 SLOW_PATH_BUDGET_SEC = 150   # 원본에서 썸네일을 새로 만드는 작업의 시간 예산(초). 넘으면 보류 → 다시 누르면 이어서
-EXCEL_MAX_PHOTOS_PER_ROW = 5     # 한 행에 세로로 쌓는 사진 최대 장수
-EXCEL_TOTAL_PHOTO_CAP = 1200     # 엑셀 한 파일에 넣는 사진 최대 장수 (파일이 너무 커지는 것 방지)
+EXCEL_MAX_PHOTOS_PER_ROW = 5     # 한 행의 사진 열에 세로로 쌓는 사진 최대 장수 (넘는 사진은 '추가 사진' 시트로)
+EXCEL_TOTAL_PHOTO_CAP = 1200     # 엑셀 한 파일에 넣는 사진 최대 장수 (넘으면 행 단위로 끊고 다음 시작 번호를 안내)
 EXCEL_SLOT_PX = 120              # 사진 1장이 차지하는 행 높이(px)
 EXCEL_MAX_ROW_PX = 540           # 엑셀 행 높이 상한(409pt) 안쪽으로 제한
 EXCEL_PHOTO_COL_CHARS = 35       # 사진 열 너비(글자 수 기준)
+EXCEL_EXTRA_SHEET_NAME = "추가 사진"   # 한 행에 5장을 넘는 사진을 담는 시트 이름
+EXCEL_EXTRA_ROW_PX = 170         # '추가 사진' 시트에서 사진 1장이 차지하는 행 높이(px)
+EXCEL_EXTRA_COL_CHARS = 45       # '추가 사진' 시트의 사진 열 너비(글자 수 기준)
 RESAMPLE_LANCZOS = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
 _DECODE_SLOTS = threading.BoundedSemaphore(4)  # 큰 사진을 동시에 '펼치는' 작업은 4개로 제한 (서버 메모리 보호)
 
@@ -526,36 +529,66 @@ def _excel_text(v):
     return str(v)
 
 
+def _no_int(v):
+    """NO 칸 값을 정수로 바꿈 (비어 있거나 숫자가 아니면 None)"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if pd.isna(f) else int(f)
+
+
+def _fill_next_excel_start():
+    """'다음 구간 번호 채우기' 버튼용: 시작 번호 입력칸을 이어서 받을 번호로 바꿈 (끝 번호는 그대로 둠)"""
+    nxt = st.session_state.get("excel_next_no")
+    if nxt:
+        st.session_state["xl_range_start"] = int(nxt)
+
+
 def build_excel_with_photos(rows_df, headers, photo_col_name, full_photos_by_id, sensitive_cols, progress_cb=None):
     """사진 포함 엑셀(.xlsx) 생성. 반환: (엑셀 바이트, 통계 dict).
+    · 한 행의 사진 5장까지는 사진 열에 세로로, 5장을 넘는 사진은 같은 파일의 '추가 사진' 시트에 한 장씩 담아 빠지는 사진이 없게 함
+    · 파일 전체 사진 한도에 닿으면 '행 단위'로 끊고, 이어서 받을 시작 번호(next_no)를 통계로 알려줌
     Streamlit(st.*)은 호출하지 않고, 진행 상황은 progress_cb(phase, done, total)로만 알린다."""
     t0 = time.monotonic()
     notify = progress_cb or (lambda phase, done, total: None)
 
-    # 1) 행마다 엑셀에 넣을 사진 목록 결정 (행당 최대 5장 + 파일 전체 상한)
-    row_urls, cap_note = [], []
-    used = capped = row_limit_omitted = 0
-    for _, row in rows_df.iterrows():
+    # 1) 행마다 엑셀에 넣을 사진 목록 결정
+    #    · 파일 전체 한도에 닿으면 그 행부터는 다음 파일로 넘긴다 (행을 반쯤만 담지 않음)
+    all_rows = rows_df
+    row_all_urls = []
+    used = capped = 0
+    for _, row in all_rows.iterrows():
         urls = list(full_photos_by_id.get(str(row.get("doc_id", "")), []))
         if not urls and photo_col_name:
             cell = row.get(photo_col_name, "")
             single = cell[0] if isinstance(cell, list) and cell else cell
             if isinstance(single, str) and single.startswith("http"):
                 urls = [single]
-        if len(urls) > EXCEL_MAX_PHOTOS_PER_ROW:
-            row_limit_omitted += len(urls) - EXCEL_MAX_PHOTOS_PER_ROW
-            urls = urls[:EXCEL_MAX_PHOTOS_PER_ROW]
-        room = max(EXCEL_TOTAL_PHOTO_CAP - used, 0)
-        was_capped = len(urls) > room
-        if was_capped:
-            capped += len(urls) - room
-            urls = urls[:room]
+        if row_all_urls and used + len(urls) > EXCEL_TOTAL_PHOTO_CAP:
+            break
+        if len(urls) > EXCEL_TOTAL_PHOTO_CAP:  # 한 행만으로 한도를 넘는 극단적인 경우 (행을 나눌 수 없어 잘라냄)
+            capped += len(urls) - EXCEL_TOTAL_PHOTO_CAP
+            urls = urls[:EXCEL_TOTAL_PHOTO_CAP]
         used += len(urls)
-        row_urls.append(urls)
-        cap_note.append(was_capped)
+        row_all_urls.append(urls)
+    included = len(row_all_urls)
+    rows_cut = len(all_rows) - included
+    rows_df = all_rows.iloc[:included]
+    row_urls = [u[:EXCEL_MAX_PHOTOS_PER_ROW] for u in row_all_urls]
+    row_extra = [u[EXCEL_MAX_PHOTOS_PER_ROW:] for u in row_all_urls]
+
+    no_list = [_no_int(v) for v in rows_df["NO"]] if "NO" in rows_df.columns else []
+    first_no = next((n for n in no_list if n is not None), None)
+    last_no = next((n for n in reversed(no_list) if n is not None), None)
+    next_no = None
+    if rows_cut and "NO" in all_rows.columns:
+        next_no = _no_int(all_rows["NO"].iloc[included])
+        if next_no is None and last_no is not None:
+            next_no = last_no + 1
 
     # 2) 사진 썸네일 확보 — 여러 장 동시 처리 (새로 만든 썸네일은 저장소에 올려 두었다가 다음에 재사용)
-    unique_urls = list(dict.fromkeys(u for urls in row_urls for u in urls))
+    unique_urls = list(dict.fromkeys(u for urls in row_all_urls for u in urls))
     results = {}
     upload_futs = []
     if unique_urls:
@@ -598,6 +631,12 @@ def build_excel_with_photos(rows_df, headers, photo_col_name, full_photos_by_id,
         ws.set_column(photo_col_idx, photo_col_idx, EXCEL_PHOTO_COL_CHARS)
     col_px = int(EXCEL_PHOTO_COL_CHARS * 7 + 5)
 
+    def _missing_text(url_list):
+        """사진을 못 넣은 칸에 적을 안내 문구"""
+        if all(results.get(u, {}).get("source") == "deferred" for u in url_list):
+            return "(사진 준비 중 — 같은 버튼을 다시 누르면 포함됩니다)"
+        return "사진 로드 실패"
+
     placed = 0
     for r, (_, row) in enumerate(rows_df.iterrows()):
         xr = r + 1
@@ -628,10 +667,7 @@ def build_excel_with_photos(rows_df, headers, photo_col_name, full_photos_by_id,
                             res["data"], res["source"], res["error"] = None, "fail", "이미지 형식 오류"
                 placed += ok
                 if urls and ok == 0:
-                    all_deferred = all(results.get(u, {}).get("source") == "deferred" for u in urls)
-                    ws.write_string(xr, ci, "(사진 준비 중 — 같은 버튼을 다시 누르면 포함됩니다)" if all_deferred else "사진 로드 실패", cell_fmt)
-                elif not urls and cap_note[r]:
-                    ws.write_string(xr, ci, "(사진 수 상한으로 생략)", cell_fmt)
+                    ws.write_string(xr, ci, _missing_text(urls), cell_fmt)
                 continue
 
             v = row.get(col_name, "")
@@ -647,6 +683,51 @@ def build_excel_with_photos(rows_df, headers, photo_col_name, full_photos_by_id,
             else:
                 ws.write_string(xr, ci, text, cell_fmt)  # '='로 시작하는 글이 수식으로 오인되지 않도록 문자열로 기록
 
+    # 3-2) 한 행에 사진이 5장을 넘으면, 6번째부터는 '추가 사진' 시트에 한 장씩 (NO로 어느 행 사진인지 찾을 수 있음)
+    extra_total = sum(len(x) for x in row_extra)
+    if extra_total:
+        ws2 = workbook.add_worksheet(EXCEL_EXTRA_SHEET_NAME)
+        label_cols = [h for h in headers if any(k in str(h) for k in ("하천", "지역", "시설명"))]
+        date_col = next((h for h in headers if "점검일" in str(h)), None)
+        for ci, (h, w) in enumerate(zip(["NO", "시설", "점검일", "사진 순번", "사진"], [8, 32, 12, 12, EXCEL_EXTRA_COL_CHARS])):
+            ws2.write_string(0, ci, h, header_fmt)
+            ws2.set_column(ci, ci, w)
+        ws2.freeze_panes(1, 0)
+        col2_px = int(EXCEL_EXTRA_COL_CHARS * 7 + 5)
+        x2 = 0
+        for r, (_, row) in enumerate(rows_df.iterrows()):
+            for j, u in enumerate(row_extra[r]):
+                x2 += 1
+                ws2.set_row(x2, EXCEL_EXTRA_ROW_PX * 0.75)
+                no_v = _no_int(row.get("NO"))
+                if no_v is not None:
+                    ws2.write_number(x2, 0, no_v, cell_fmt)
+                else:
+                    ws2.write_blank(x2, 0, None, cell_fmt)
+                label = " · ".join(t for t in (_excel_text(row.get(c, "")) for c in label_cols) if t)
+                ws2.write_string(x2, 1, label, cell_fmt)
+                ws2.write_string(x2, 2, _excel_text(row.get(date_col, "")) if date_col else "", cell_fmt)
+                ws2.write_string(x2, 3, f"{EXCEL_MAX_PHOTOS_PER_ROW + j + 1}번째", cell_fmt)
+                ws2.write_blank(x2, 4, None, cell_fmt)
+                res = results.get(u)
+                inserted = False
+                if res and res["data"]:
+                    scale = min((col2_px - 10) / res["w"], (EXCEL_EXTRA_ROW_PX - 10) / res["h"], 1.0)
+                    try:
+                        ws2.insert_image(x2, 4, f"extra_{x2}.jpg", {
+                            "image_data": io.BytesIO(res["data"]),
+                            "x_scale": scale, "y_scale": scale,
+                            "x_offset": 5, "y_offset": 5,
+                            "object_position": 1,
+                            "description": "현장 사진(추가)",
+                        })
+                        inserted = True
+                        placed += 1
+                    except Exception:
+                        res["data"], res["source"], res["error"] = None, "fail", "이미지 형식 오류"
+                if not inserted:
+                    ws2.write_string(x2, 4, _missing_text([u]), cell_fmt)
+
     workbook.close()
 
     counts = {"cache": 0, "made": 0, "deferred": 0, "fail": 0}
@@ -654,10 +735,12 @@ def build_excel_with_photos(rows_df, headers, photo_col_name, full_photos_by_id,
         counts[res["source"]] = counts.get(res["source"], 0) + 1
     first_error = next((r["error"] for r in results.values() if r["source"] == "fail" and r["error"]), "")
     stats = {
-        "rows": len(row_urls), "placed": placed,
+        "rows": included, "rows_total": len(all_rows), "rows_cut": rows_cut,
+        "first_no": first_no, "last_no": last_no, "next_no": next_no,
+        "placed": placed, "extra": extra_total,
         "cache": counts["cache"], "made": counts["made"], "saved": saved,
         "deferred": counts["deferred"], "failed": counts["fail"],
-        "capped": capped, "row_limit_omitted": row_limit_omitted,
+        "capped": capped,
         "first_error": first_error, "elapsed": time.monotonic() - t0,
     }
     return output.getvalue(), stats
@@ -1051,80 +1134,122 @@ with col_down1:
 
 with col_down2:
     st.caption("⚡ 처음 한 번은 사진 축소본(썸네일)을 만드느라 시간이 걸리고, 그 뒤로는 저장된 축소본을 재사용해 훨씬 빠릅니다.")
+    st.caption(
+        f"📌 사진이 많으면 번호(NO) 구간을 나눠 저장하세요. 한 파일에 사진을 최대 {EXCEL_TOTAL_PHOTO_CAP}장 담고, 넘으면 이어서 받을 번호를 알려드립니다. "
+        "⚠️ 구간을 모두 받기 전에는 행을 삭제하지 마세요 (삭제하면 번호가 앞으로 당겨집니다)."
+    )
+    xl_start = st.number_input("시작 번호 (NO)", min_value=1, step=1, key="xl_range_start")
+    xl_end = st.number_input("끝 번호 (NO) · 0이면 마지막까지", min_value=0, step=1, key="xl_range_end")
     if st.button("🖼️ 사진 포함 정식 엑셀 생성하기", use_container_width=True):
-        photo_col_name = next((c for c in col_order if "사진" in c or "URL" in c or "링크" in c), None)
-        progress_bar = st.progress(0.0, text="사진 목록을 불러오는 중...")
+        xl_start, xl_end = int(xl_start), int(xl_end)
+        rows_src, range_error = edited_df, ""
+        if xl_end and xl_end < xl_start:
+            range_error = "끝 번호가 시작 번호보다 작습니다. 번호를 다시 확인해 주세요."
+        elif xl_start > 1 or xl_end > 0:
+            no_num = pd.to_numeric(edited_df["NO"], errors="coerce")
+            sel = no_num >= xl_start
+            if xl_end > 0:
+                sel = sel & (no_num <= xl_end)
+            rows_src = edited_df[sel]
+            if rows_src.empty:
+                range_error = "선택한 번호 범위에 해당하는 행이 없습니다. 번호를 다시 확인해 주세요."
 
-        # 🔧 표에는 대표사진 1장만 남아있으므로, DB에서 각 행의 '전체 사진 목록'을 doc_id 기준으로 다시 불러온다
-        full_photos_by_id = {}
-        for doc in db.collection("infra_management").stream():
-            d = doc.to_dict()
-            raw_val = d.get(photo_col_name, []) if photo_col_name else []
-            if isinstance(raw_val, list):
-                urls = [str(u).strip() for u in raw_val if str(u).strip().startswith("http")]
-            elif isinstance(raw_val, str) and raw_val.strip().startswith("http"):
-                urls = [raw_val.strip()]
-            else:
-                urls = []
-            full_photos_by_id[doc.id] = urls
+        if range_error:
+            st.warning(f"⚠️ {range_error}")
+        else:
+            photo_col_name = next((c for c in col_order if "사진" in c or "URL" in c or "링크" in c), None)
+            progress_bar = st.progress(0.0, text="사진 목록을 불러오는 중...")
 
-        def _on_excel_progress(phase, done, total):
-            if phase == "photos":
-                progress_bar.progress(min(done / max(total, 1), 1.0) * 0.9, text=f"사진 준비 중... {done}/{total}장")
-            else:
-                progress_bar.progress(0.95, text="엑셀 파일 만드는 중...")
+            # 🔧 표에는 대표사진 1장만 남아있으므로, DB에서 각 행의 '전체 사진 목록'을 doc_id 기준으로 다시 불러온다
+            full_photos_by_id = {}
+            for doc in db.collection("infra_management").stream():
+                d = doc.to_dict()
+                raw_val = d.get(photo_col_name, []) if photo_col_name else []
+                if isinstance(raw_val, list):
+                    urls = [str(u).strip() for u in raw_val if str(u).strip().startswith("http")]
+                elif isinstance(raw_val, str) and raw_val.strip().startswith("http"):
+                    urls = [raw_val.strip()]
+                else:
+                    urls = []
+                full_photos_by_id[doc.id] = urls
 
-        try:
-            xlsx_bytes, xl_stats = build_excel_with_photos(
-                edited_df, display_order, photo_col_name, full_photos_by_id, sensitive_text_cols, _on_excel_progress
-            )
-        except Exception as e:
-            xlsx_bytes, xl_stats = None, None
-            progress_bar.empty()
-            st.error(f"엑셀 생성 중 오류가 발생했습니다: {type(e).__name__}: {e}")
+            def _on_excel_progress(phase, done, total):
+                if phase == "photos":
+                    progress_bar.progress(min(done / max(total, 1), 1.0) * 0.9, text=f"사진 준비 중... {done}/{total}장")
+                else:
+                    progress_bar.progress(0.95, text="엑셀 파일 만드는 중...")
 
-        if xlsx_bytes is not None:
-            progress_bar.empty()
-            st.session_state.excel_output = xlsx_bytes
-            st.session_state.excel_partial = int(xl_stats["deferred"])  # 0이면 완성본, 1 이상이면 사진이 덜 들어간 임시본
-            log_access("엑셀 생성", f"이름가리기={mask_active}, 사진={xl_stats['placed']}장")
-            if xl_stats["deferred"]:
-                st.warning(
-                    f"⏳ 시간 제한({SLOW_PATH_BUDGET_SEC}초) 때문에 사진 {xl_stats['deferred']}장이 아직 준비되지 않았습니다. "
-                    "같은 버튼을 한 번 더 누르면 이어서 처리해 완성합니다 (이미 만든 썸네일은 저장되어 있어 훨씬 빠릅니다)."
+            try:
+                xlsx_bytes, xl_stats = build_excel_with_photos(
+                    rows_src, display_order, photo_col_name, full_photos_by_id, sensitive_text_cols, _on_excel_progress
                 )
-            else:
-                st.success(
-                    f"✅ 엑셀 파일 생성이 완료되었습니다! (사진 {xl_stats['placed']}장 · "
-                    f"{len(xlsx_bytes) / 1024 / 1024:.1f}MB · {xl_stats['elapsed']:.0f}초) 아래 버튼을 눌러 저장하세요."
-                )
-            if xl_stats["saved"]:
-                st.caption(f"🆕 이번에 새로 만든 썸네일 {xl_stats['saved']}장을 저장해 두었습니다. 다음부터는 훨씬 빨라집니다.")
-            if xl_stats["made"] > xl_stats["saved"]:
-                st.caption(f"⚠️ 새로 만든 썸네일 {xl_stats['made'] - xl_stats['saved']}장은 저장하지 못했습니다 (이번 엑셀에는 정상 포함됨). 다음에 다시 시도합니다.")
-            if xl_stats["failed"]:
-                st.warning(
-                    f"⚠️ 사진 {xl_stats['failed']}장은 불러오지 못해 '사진 로드 실패'로 표시했습니다 "
-                    f"(삭제된 사진이거나 네트워크 오류일 수 있습니다). 첫 오류: {xl_stats['first_error']}"
-                )
-            if xl_stats["capped"]:
-                st.info(f"ℹ️ 파일 크기 보호를 위해 사진은 최대 {EXCEL_TOTAL_PHOTO_CAP}장까지만 넣습니다 ({xl_stats['capped']}장 제외).")
-            if xl_stats["row_limit_omitted"]:
-                st.caption(f"ℹ️ 한 행에는 사진을 최대 {EXCEL_MAX_PHOTOS_PER_ROW}장까지만 넣습니다 ({xl_stats['row_limit_omitted']}장 제외).")
+            except Exception as e:
+                xlsx_bytes, xl_stats = None, None
+                progress_bar.empty()
+                st.error(f"엑셀 생성 중 오류가 발생했습니다: {type(e).__name__}: {e}")
+
+            if xlsx_bytes is not None:
+                progress_bar.empty()
+                _f_no, _l_no = xl_stats["first_no"], xl_stats["last_no"]
+                _has_range = _f_no is not None and _l_no is not None
+                st.session_state.excel_output = xlsx_bytes
+                st.session_state.excel_partial = int(xl_stats["deferred"])  # 0이면 완성본, 1 이상이면 사진이 덜 들어간 임시본
+                st.session_state.excel_next_no = xl_stats["next_no"]       # 한도에 닿아 끊겼다면 이어서 받을 시작 번호
+                st.session_state.excel_label = f"NO{_f_no}-{_l_no}" if _has_range else ""
+                log_access("엑셀 생성", f"이름가리기={mask_active}, 번호={_f_no}~{_l_no}, 사진={xl_stats['placed']}장")
+                _range_text = f"NO {_f_no}~{_l_no} · " if _has_range else ""
+                if xl_stats["deferred"]:
+                    st.warning(
+                        f"⏳ 시간 제한({SLOW_PATH_BUDGET_SEC}초) 때문에 사진 {xl_stats['deferred']}장이 아직 준비되지 않았습니다. "
+                        "같은 버튼을 한 번 더 누르면 이어서 처리해 완성합니다 (이미 만든 썸네일은 저장되어 있어 훨씬 빠릅니다)."
+                    )
+                else:
+                    st.success(
+                        f"✅ 엑셀 파일 생성이 완료되었습니다! ({_range_text}{xl_stats['rows']}행 · 사진 {xl_stats['placed']}장 · "
+                        f"{len(xlsx_bytes) / 1024 / 1024:.1f}MB · {xl_stats['elapsed']:.0f}초) 아래 버튼을 눌러 저장하세요."
+                    )
+                if xl_stats["rows_cut"]:
+                    st.info(
+                        f"ℹ️ 한 파일에 담는 사진 한도({EXCEL_TOTAL_PHOTO_CAP}장) 때문에 NO {_l_no}까지만 담았습니다. "
+                        f"남은 {xl_stats['rows_cut']}행은 시작 번호를 {xl_stats['next_no']}로 해서 이어서 만드세요."
+                    )
+                if xl_stats["extra"]:
+                    st.info(
+                        f"ℹ️ 한 행에 {EXCEL_MAX_PHOTOS_PER_ROW}장을 넘는 사진 {xl_stats['extra']}장은 같은 파일의 "
+                        f"'{EXCEL_EXTRA_SHEET_NAME}' 시트에 담았습니다 (NO로 어느 행 사진인지 찾을 수 있습니다)."
+                    )
+                if xl_stats["saved"]:
+                    st.caption(f"🆕 이번에 새로 만든 썸네일 {xl_stats['saved']}장을 저장해 두었습니다. 다음부터는 훨씬 빨라집니다.")
+                if xl_stats["made"] > xl_stats["saved"]:
+                    st.caption(f"⚠️ 새로 만든 썸네일 {xl_stats['made'] - xl_stats['saved']}장은 저장하지 못했습니다 (이번 엑셀에는 정상 포함됨). 다음에 다시 시도합니다.")
+                if xl_stats["failed"]:
+                    st.warning(
+                        f"⚠️ 사진 {xl_stats['failed']}장은 불러오지 못해 '사진 로드 실패'로 표시했습니다 "
+                        f"(삭제된 사진이거나 네트워크 오류일 수 있습니다). 첫 오류: {xl_stats['first_error']}"
+                    )
+                if xl_stats["capped"]:
+                    st.warning(f"⚠️ 한 행에 사진이 {EXCEL_TOTAL_PHOTO_CAP}장을 넘어 {xl_stats['capped']}장은 이 엑셀에 담지 못했습니다.")
 
     if "excel_output" in st.session_state:
         if st.session_state.get("excel_partial"):
             st.caption(f"⚠️ 아래 파일은 사진 {st.session_state.excel_partial}장이 빠진 임시본입니다. 위 버튼을 한 번 더 눌러 완성하세요.")
+        _xl_label = st.session_state.get("excel_label", "")
         st.download_button(
             label="💾 완성된 엑셀(.xlsx) 저장하기",
             data=st.session_state.excel_output,
-            file_name=f"하수관로_시설물_점검이력대장_사진포함_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            file_name=f"하수관로_시설물_점검이력대장_사진포함_{_xl_label + '_' if _xl_label else ''}{datetime.now().strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True,
             type="primary",
             on_click=log_access,
             args=("엑셀 다운로드", f"이름가리기={mask_active}"),
         )
+        _xl_next = st.session_state.get("excel_next_no")
+        if _xl_next and not st.session_state.get("excel_partial"):  # 사진이 덜 들어간 임시본이면 먼저 완성하도록 다음 구간 버튼은 숨김
+            if st.session_state.get("xl_range_start") != _xl_next:
+                st.button(f"▶ 다음 구간 이어받기 (시작 번호를 {_xl_next}로 채우기)", on_click=_fill_next_excel_start, use_container_width=True)
+            else:
+                st.caption(f"👉 시작 번호가 {_xl_next}로 채워졌습니다. 위의 '사진 포함 정식 엑셀 생성하기'를 누르면 다음 파일이 만들어집니다.")
 
 # 4. 수동 일괄 저장 로직
 photo_col = next((c for c in col_order if "사진" in c or "URL" in c or "링크" in c), None)
